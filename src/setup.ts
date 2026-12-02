@@ -71,6 +71,15 @@ function nextGroupName(
   return null; // a real project name is already there -- leave the title alone
 }
 
+/** One canonical visible name for WhatsApp, Drive and both COSMIC projects. */
+function sharedProjectName(c: GroupCase, s: ProjectSetup): string {
+  const title = (s.projectTitle ?? '').trim();
+  // Preserve legacy single-student naming. The roster workflow is explicitly
+  // new-students-only and is identified by the source used at group creation.
+  if (c.source !== 'assessment-roster') return title || c.groupName;
+  return title ? (nextGroupName(c.groupName, title, true) ?? c.groupName) : c.groupName;
+}
+
 /** Has the mentor actually been introduced to the family? */
 function mentorReady(c: GroupCase): boolean {
   return c.mentorIntroSentAt !== null;
@@ -149,10 +158,12 @@ async function stepSync(c: GroupCase): Promise<StepOutcome> {
 async function ensureDrive(c: GroupCase, s: ProjectSetup): Promise<StepOutcome> {
   // Reuse the folder from a prior attempt so a retry never makes a second one.
   let folderId = s.driveFolderId;
+  const rosterNaming = c.source === 'assessment-roster';
+  const folderName = rosterNaming
+    ? sharedProjectName(c, s)
+    : (c.studentName.trim() || c.groupName);
   if (!folderId) {
-    // Folder is named for the student.
-    const name = c.studentName.trim() || c.groupName;
-    const created = await drive.createFolder(name, drive.studentsParentId());
+    const created = await drive.createFolder(folderName, drive.studentsParentId());
     folderId = created.id;
     // Persist the folder before granting, so a crash between the two still
     // leaves the id on record for the retry.
@@ -160,23 +171,38 @@ async function ensureDrive(c: GroupCase, s: ProjectSetup): Promise<StepOutcome> 
       driveFolderId: created.id,
       driveFolderUrl: created.url,
     });
+  } else if (rosterNaming) {
+    // POC bootstrap may have made the folder while the title was still
+    // "Custom Project". The regular setup pass brings it up to date without
+    // creating another folder.
+    await drive.renameFile(folderId, folderName);
   }
 
   const notes: string[] = [];
+  const roster = await db.listCaseStudents(c.id);
+  const familyGrantees: Array<[label: string, email: string | null]> = roster.length
+    ? roster.flatMap((student) => [
+        [`student ${student.studentName}`, student.studentEmail] as [string, string | null],
+        [`parent of ${student.studentName}`, student.parentEmail] as [string, string | null],
+      ])
+    : [['student', c.studentEmail], ['parent', c.parentEmail]];
   const grantees: Array<[label: string, email: string | null]> = [
-    ['student', c.studentEmail],
-    ['parent', c.parentEmail],
+    ...familyGrantees,
     // The standing ops list. Re-granting someone the same role is accepted by
     // Drive, so this is harmless on a folder intake already shared.
     ...config.google.autoAccessEmails.map(
       (email) => ['team', email] as [string, string | null]
     ),
   ];
+  const granted = new Set<string>();
   for (const [label, email] of grantees) {
     if (!email || !email.trim()) {
       notes.push(`no ${label} email -- access not granted`);
       continue;
     }
+    const normalized = email.trim().toLowerCase();
+    if (granted.has(normalized)) continue;
+    granted.add(normalized);
     try {
       await drive.grantAccess(folderId, email.trim(), 'writer');
     } catch (err) {
@@ -444,6 +470,105 @@ async function ensureCosmicStudent(
   return { outcome: { status: 'OK' }, credentials: created.credentials };
 }
 
+interface ProvisionedRoster {
+  roster: db.CaseStudent[];
+  states: db.SetupStudent[];
+  cosmicStudentIds: string[];
+  primaryCosmicStudentId: string;
+}
+
+/** Create/resolve a separate COSMIC login for every student in the case. */
+async function ensureCosmicRoster(c: GroupCase, s: ProjectSetup): Promise<ProvisionedRoster> {
+  if (!cosmic.cosmicConfigured()) throw new Error('COSMIC is not configured');
+  if (!c.programCode) throw new Error('cosmic students: programme has not been selected');
+
+  const roster = await db.listCaseStudents(c.id);
+  if (roster.length === 0) throw new Error('cosmic students: case has no active roster');
+  let states = await db.ensureSetupStudents(c.id);
+  const stateByStudent = new Map(states.map((state) => [state.caseStudentId, state]));
+
+  for (const student of roster) {
+    let state = stateByStudent.get(student.id);
+    if (!state) throw new Error(`cosmic student: provisioning row missing for ${student.studentName}`);
+    if (state.accountStatus === 'OK' && state.cosmicStudentId) continue;
+
+    const email = (student.studentEmail ?? '').trim();
+    if (!email) throw new Error(`cosmic student: ${student.studentName} has no email`);
+    const phoneForCountry = (student.studentPhone ?? '').trim() || (student.parentPhone ?? '').trim();
+    if (!phoneForCountry) throw new Error(`cosmic student: ${student.studentName} has no phone for COMP_AI country`);
+
+    try {
+      const { first, last } = splitName(student.studentName);
+      const themes = s.curriculumSubject && s.curriculumSubject.toUpperCase() !== 'NONE'
+        ? [s.curriculumSubject]
+        : [];
+      let created: cosmic.CreatedStudent;
+      try {
+        created = await cosmic.createStudent({
+          first_name: first,
+          last_name: last,
+          email,
+          comp_ai_country: compAiCountryFromPhone(phoneForCountry),
+          program_enrolled: c.programCode,
+          ...(student.studentPhone ? { phone: student.studentPhone, whatsapp_phone: student.studentPhone } : {}),
+          ...(student.parentName ? { parent_name: student.parentName } : {}),
+          ...(student.parentEmail ? { parent_email: student.parentEmail } : {}),
+          ...(student.parentPhone ? { parent_phone: student.parentPhone } : {}),
+          ...(themes.length ? { project_themes_interested: themes, field_interest_tags: themes } : {}),
+        });
+      } catch (err) {
+        const duplicate = err instanceof cosmic.CosmicError && err.status === 400 &&
+          /already exists|duplicate key|users_email_key|23505/i.test(`${JSON.stringify(err.details)} ${err.message}`);
+        if (!duplicate) throw err;
+        const existing = await cosmic.findStudentByEmail(email);
+        if (!existing) {
+          throw new Error(`${email} already belongs to a non-student COSMIC user`);
+        }
+        created = { id: existing.id, user_id: existing.user_id };
+      }
+
+      if (created.user_id) await cosmic.verifyUser(created.user_id);
+      state = await db.updateSetupStudent(c.id, student.id, {
+        cosmicStudentId: created.id,
+        cosmicUserId: created.user_id || null,
+        accountStatus: 'OK',
+        pendingCosmicCredentials: created.credentials ?? null,
+        attempts: state.attempts + 1,
+        lastError: null,
+      });
+      stateByStudent.set(student.id, state);
+
+      // Preserve the legacy primary pointers until every consumer has moved to
+      // project_setup_students.
+      if (student.isPrimary) {
+        await db.updateSetup(c.id, {
+          cosmicStudentId: created.id,
+          cosmicUserId: created.user_id || null,
+          ...(created.credentials ? { pendingCosmicCredentials: created.credentials } : {}),
+        });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await db.updateSetupStudent(c.id, student.id, {
+        accountStatus: 'FAILED',
+        attempts: state.attempts + 1,
+        lastError: message,
+      });
+      throw new Error(`${student.studentName}: ${message}`);
+    }
+  }
+
+  states = await db.ensureSetupStudents(c.id);
+  const cosmicStudentIds = states.map((state) => state.cosmicStudentId).filter((id): id is string => Boolean(id));
+  if (cosmicStudentIds.length !== roster.length) {
+    throw new Error(`cosmic students: provisioned ${cosmicStudentIds.length}/${roster.length}`);
+  }
+  const primary = roster.find((student) => student.isPrimary) ?? roster[0]!;
+  const primaryState = states.find((state) => state.caseStudentId === primary.id);
+  if (!primaryState?.cosmicStudentId) throw new Error('cosmic students: primary account is missing');
+  return { roster, states, cosmicStudentIds, primaryCosmicStudentId: primaryState.cosmicStudentId };
+}
+
 async function stepCosmicStudent(c: GroupCase, s: ProjectSetup): Promise<StepOutcome> {
   // New accounts belong to the early POC lane: that is what guarantees the
   // one-time password is not sent until the POC project exists. The regular
@@ -464,16 +589,21 @@ async function stepCosmicProject(c: GroupCase, s: ProjectSetup): Promise<StepOut
     return { status: 'BLOCKED', note: 'waiting for project title and description' };
   }
   if (!cosmic.cosmicConfigured()) return { status: 'SKIPPED', note: 'COSMIC not configured' };
+  const rosterStates = await db.ensureSetupStudents(c.id);
+  const rosterIds = rosterStates.map((state) => state.cosmicStudentId).filter((id): id is string => Boolean(id));
+  if (rosterIds.length === 0) throw new Error('cosmic project: no provisioned roster students');
   if (s.cosmicProjectId) {
     // A retry may resume after the project id was saved but before the step
     // completed. Re-apply the authoritative case owner so such rows are not
     // left invisible on the POC dashboard.
     await cosmic.setProjectPocOwner(s.cosmicProjectId, c.pocOwnerId);
+    await cosmic.setProjectName(s.cosmicProjectId, sharedProjectName(c, s));
+    await cosmic.enrollProjectStudents(s.cosmicProjectId, rosterIds, s.cosmicStudentId ?? rosterIds[0]!);
     return { status: 'OK' };
   }
   if (!s.cosmicStudentId) throw new Error('cosmic project: no student id (student step must run first)');
 
-  const title = (s.projectTitle ?? '').trim() || c.groupName;
+  const title = sharedProjectName(c, s);
 
   // Resolve the COSMIC mentor id: mentor email via SYNC, then match in COSMIC
   // (falling back to a name match).
@@ -511,6 +641,7 @@ async function stepCosmicProject(c: GroupCase, s: ProjectSetup): Promise<StepOut
     start_date: ymd(start),
     end_date: ymd(end),
   });
+  await cosmic.enrollProjectStudents(created.id, rosterIds, s.cosmicStudentId);
   await db.updateSetup(s.caseId, { cosmicProjectId: created.id });
   return { status: 'OK' };
 }
@@ -531,14 +662,15 @@ async function stepCosmicSyncGroup(c: GroupCase, s: ProjectSetup): Promise<StepO
 
 async function deliverCredentialsAfterPocProject(
   c: GroupCase,
-  credentials: cosmic.Credentials
+  credentials: cosmic.Credentials,
+  studentName = c.studentName
 ): Promise<void> {
   try {
-    await periskope.sendMessage(c.chatId, credentialsMessage(c.studentName, credentials));
+    await periskope.sendMessage(c.chatId, credentialsMessage(studentName, credentials));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     await slack.postNote(
-      `:key: COSMIC login for ${c.studentName} (WhatsApp send failed: ${message}) -- ` +
+      `:key: COSMIC login for ${studentName} (WhatsApp send failed: ${message}) -- ` +
         `username: ${credentials.username}, password: ${credentials.password}`
     );
   }
@@ -562,7 +694,6 @@ export async function runPocBootstrap(caseId: string): Promise<void> {
     return;
   }
 
-  let credentials: cosmic.Credentials | undefined;
   try {
     if (s.stepPocDrive !== 'OK' && s.stepPocDrive !== 'SKIPPED') {
       const outcome = await ensureDrive(c, s);
@@ -571,39 +702,41 @@ export async function runPocBootstrap(caseId: string): Promise<void> {
     }
 
     if (s.stepCosmicStudent !== 'OK' && s.stepCosmicStudent !== 'SKIPPED') {
-      const student = await ensureCosmicStudent(c, s, false);
-      credentials = student.credentials;
-      if (student.outcome.status === 'BLOCKED') throw new Error(student.outcome.note);
+      await ensureCosmicRoster(c, s);
       s = await db.updateSetup(caseId, {
-        stepCosmicStudent: student.outcome.status,
-        ...(student.outcome.status === 'SKIPPED'
-          ? { stepCosmicPocProject: 'SKIPPED' as const }
-          : {}),
+        stepCosmicStudent: 'OK',
         lastError: null,
       });
     }
 
     if (s.stepCosmicPocProject !== 'OK' && s.stepCosmicPocProject !== 'SKIPPED') {
-      if (!s.cosmicStudentId) throw new Error('POC project: no COSMIC student id');
+      const provisioned = await ensureCosmicRoster(c, s);
+      if (!s.cosmicStudentId) {
+        s = await db.updateSetup(caseId, { cosmicStudentId: provisioned.primaryCosmicStudentId });
+      }
+      const primaryStudentId = s.cosmicStudentId ?? provisioned.primaryCosmicStudentId;
+      const projectName = sharedProjectName(c, s);
       if (!sync.syncConfigured()) throw new Error('POC project: SYNC is not configured');
       const groupId = await sync.findGroupIdByJid(c.chatId);
       if (!groupId) throw new Error(`POC project: no SYNC group for JID ${c.chatId}`);
 
       let project: { id: string };
+      let cmpStorage: 'project' | 'poc_project' | null = null;
       if (c.programCode === 'CMP') {
         // New CMP engagements are ordinary projects (with no mentor or
         // milestones). Keep recognizing an existing legacy poc_projects row
         // so this rollout does not migrate or duplicate old students.
         const existing = await cosmic.findCmpProject(
-          s.cosmicStudentId,
+          primaryStudentId,
           groupId,
           c.pocOwnerId
         );
         const legacy = existing
           ? null
-          : await cosmic.findPocProject(s.cosmicStudentId, groupId);
+          : await cosmic.findPocProject(primaryStudentId, groupId);
 
         if (legacy) {
+          cmpStorage = 'poc_project';
           if (legacy.poc_owner_id && legacy.poc_owner_id !== c.pocOwnerId) {
             throw new Error(
               `Legacy CMP POC project ${legacy.id} belongs to a different Cosmic POC owner`
@@ -613,34 +746,50 @@ export async function runPocBootstrap(caseId: string): Promise<void> {
             await cosmic.setPocProjectOwner(legacy.id, c.pocOwnerId);
           }
           project = legacy;
+          await cosmic.setPocProjectName(project.id, projectName);
+          await cosmic.enrollPocProjectStudents(
+            project.id,
+            provisioned.cosmicStudentIds,
+            primaryStudentId
+          );
         } else {
+          cmpStorage = 'project';
           if (existing?.poc_owner_id && existing.poc_owner_id !== c.pocOwnerId) {
             throw new Error(
               `CMP project ${existing.id} belongs to a different Cosmic POC owner`
             );
           }
           project = existing ?? await cosmic.createProject({
-            student_id: s.cosmicStudentId,
+            student_id: primaryStudentId,
             poc_owner_id: c.pocOwnerId,
-            project_name: `CreatED X ${c.studentName}: Custom Project`,
+            project_name: projectName,
             project_track: 'product',
             status: 'not_started',
           });
 
           // Persist before linking. If the SYNC check fails or this process is
           // restarted, the next run reuses the same unlinked project.
-          if (s.cosmicPocProjectId !== project.id) {
-            s = await db.updateSetup(caseId, { cosmicPocProjectId: project.id });
+          if (s.cosmicProjectId !== project.id || s.cosmicPocProjectId) {
+            s = await db.updateSetup(caseId, {
+              cosmicProjectId: project.id,
+              cosmicPocProjectId: null,
+            });
           }
           if (!existing?.poc_owner_id) {
             await cosmic.setProjectPocOwner(project.id, c.pocOwnerId);
           }
+          await cosmic.setProjectName(project.id, projectName);
           if (existing?.sync_group_id !== groupId) {
             await cosmic.setProjectSyncGroup(project.id, groupId);
           }
+          await cosmic.enrollProjectStudents(
+            project.id,
+            provisioned.cosmicStudentIds,
+            primaryStudentId
+          );
         }
       } else {
-        const existing = await cosmic.findPocProject(s.cosmicStudentId, groupId);
+        const existing = await cosmic.findPocProject(primaryStudentId, groupId);
         if (existing?.poc_owner_id && existing.poc_owner_id !== c.pocOwnerId) {
           throw new Error(
             `POC project ${existing.id} already belongs to a different Cosmic POC owner`
@@ -651,27 +800,55 @@ export async function runPocBootstrap(caseId: string): Promise<void> {
         }
         project = existing ?? await cosmic.createPocProject({
           poc_owner_id: c.pocOwnerId,
-          student_id: s.cosmicStudentId,
+          student_id: primaryStudentId,
           sync_group_id: groupId,
-          project_name: `CreatED X ${c.studentName}: Custom Project`,
+          project_name: projectName,
           project_track: c.programCode === 'RBP' ? 'product_research' : 'product',
         });
+        await cosmic.setPocProjectName(project.id, projectName);
+        await cosmic.enrollPocProjectStudents(
+          project.id,
+          provisioned.cosmicStudentIds,
+          primaryStudentId
+        );
       }
-      s = await db.updateSetup(caseId, {
-        cosmicPocProjectId: project.id,
-        stepCosmicPocProject: 'OK',
-        lastError: null,
-      });
+      s = await db.updateSetup(caseId, c.programCode === 'CMP'
+        ? {
+            cosmicProjectId: cmpStorage === 'project' ? project.id : s.cosmicProjectId,
+            cosmicPocProjectId: cmpStorage === 'poc_project' ? project.id : null,
+            stepCosmicProject: cmpStorage === 'project' ? 'OK' : 'SKIPPED',
+            stepCosmicSyncGroup: 'OK',
+            stepCosmicPocProject: 'OK',
+            lastError: null,
+          }
+        : {
+            cosmicPocProjectId: project.id,
+            stepCosmicPocProject: 'OK',
+            lastError: null,
+          });
     }
 
-    credentials = credentials ?? s.pendingCosmicCredentials ?? undefined;
-    if (s.stepCosmicPocProject === 'OK' && credentials && !s.cosmicCredentialsDeliveredAt) {
-      await deliverCredentialsAfterPocProject(c, credentials);
-      s = await db.updateSetup(caseId, {
-        pendingCosmicCredentials: null,
-        cosmicCredentialsDeliveredAt: new Date(),
-        lastError: null,
-      });
+    if (s.stepCosmicPocProject === 'OK') {
+      const roster = await db.listCaseStudents(caseId);
+      const states = await db.ensureSetupStudents(caseId);
+      const stateByStudent = new Map(states.map((state) => [state.caseStudentId, state]));
+      for (const student of roster) {
+        const state = stateByStudent.get(student.id);
+        if (!state?.pendingCosmicCredentials || state.credentialsDeliveredAt) continue;
+        await deliverCredentialsAfterPocProject(c, state.pendingCosmicCredentials, student.studentName);
+        await db.updateSetupStudent(caseId, student.id, {
+          pendingCosmicCredentials: null,
+          credentialsDeliveredAt: new Date(),
+          lastError: null,
+        });
+      }
+      if (!s.cosmicCredentialsDeliveredAt) {
+        s = await db.updateSetup(caseId, {
+          pendingCosmicCredentials: null,
+          cosmicCredentialsDeliveredAt: new Date(),
+          lastError: null,
+        });
+      }
     }
 
     if (s.stepPocDriveAccess !== 'OK' && s.stepPocDriveAccess !== 'SKIPPED') {
@@ -693,6 +870,53 @@ export async function runPocBootstrap(caseId: string): Promise<void> {
     await db.updateSetup(caseId, { pocStatus: 'FAILED', lastError: `poc bootstrap: ${message}` });
     await slack.postNote(`:warning: POC bootstrap failed for <${slack.caseLink(caseId)}> (${c.studentName}): ${message}`);
   }
+}
+
+/** Repair CMP rows made before ordinary projects had their own setup pointer. */
+async function reconcileCmpBridgePointers(): Promise<number> {
+  let repaired = 0;
+  for (const setup of await db.listCmpBridgeRepairable()) {
+    const caseRow = await db.findCaseById(setup.caseId);
+    const projectId = setup.cosmicPocProjectId;
+    if (!caseRow || !projectId) continue;
+
+    try {
+      const ordinary = await cosmic.getProjectById(projectId);
+      if (ordinary) {
+        const groupId = await sync.findGroupIdByJid(caseRow.chatId);
+        if (!groupId) throw new Error(`no SYNC group for JID ${caseRow.chatId}`);
+        if (ordinary.sync_group_id !== groupId) {
+          await cosmic.setProjectSyncGroup(projectId, groupId, caseRow.chatId);
+        }
+        await db.updateSetup(setup.caseId, {
+          cosmicProjectId: projectId,
+          cosmicPocProjectId: null,
+          stepCosmicProject: 'OK',
+          stepCosmicSyncGroup: 'OK',
+          lastError: null,
+        });
+        repaired++;
+        continue;
+      }
+
+      // An unmigrated legacy CMP engagement legitimately remains in
+      // poc_projects. Its own sync_group_id is the bridge, so only the shared
+      // bridge status needs completing.
+      const legacy = await cosmic.getPocProjectById(projectId);
+      if (legacy?.sync_group_id) {
+        await db.updateSetup(setup.caseId, {
+          stepCosmicProject: 'SKIPPED',
+          stepCosmicSyncGroup: 'OK',
+          lastError: null,
+        });
+        repaired++;
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[${setup.caseId}] CMP bridge reconciliation failed: ${message}`);
+    }
+  }
+  return repaired;
 }
 
 /** Apply an introduced RBP research mentor to Drive and the real Cosmic project. */
@@ -932,6 +1156,8 @@ export async function runCase(caseId: string): Promise<void> {
  */
 export async function reconcileOnce(): Promise<{ ran: number }> {
   let ran = 0;
+
+  ran += await reconcileCmpBridgePointers();
 
   const pocRunnable = await db.listPocBootstrapRunnable(config.setup.maxAttempts);
   for (const s of pocRunnable) {

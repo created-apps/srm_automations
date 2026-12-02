@@ -79,6 +79,7 @@ export interface GroupCase {
   projectName: string | null;
   programCode: 'PPP' | 'RBP' | 'CMP' | null;
   pocOwnerId: string | null;
+  source: string | null;
   stage: CaseStage;
   mentorName: string | null;
   /**
@@ -115,6 +116,7 @@ interface GroupCaseRow {
   project_name: string | null;
   program_code: 'PPP' | 'RBP' | 'CMP' | null;
   poc_owner_id: string | null;
+  source: string | null;
   stage: CaseStage;
   mentor_name: string | null;
   mentor_intro_sent_at: string | null;
@@ -127,7 +129,7 @@ interface GroupCaseRow {
 }
 
 const CASE_COLUMNS =
-  'id,chat_id,group_name,student_name,student_phone,student_email,parent_name,parent_phone,parent_email,project_name,program_code,poc_owner_id,stage,mentor_name,mentor_intro_sent_at,mentor_sync_user_id,research_mentor_name,research_mentor_sync_user_id,research_mentor_intro_sent_at,previous_research_mentor_sync_user_id,operations_stopped_at';
+  'id,chat_id,group_name,student_name,student_phone,student_email,parent_name,parent_phone,parent_email,project_name,program_code,poc_owner_id,source,stage,mentor_name,mentor_intro_sent_at,mentor_sync_user_id,research_mentor_name,research_mentor_sync_user_id,research_mentor_intro_sent_at,previous_research_mentor_sync_user_id,operations_stopped_at';
 
 function toCase(row: GroupCaseRow): GroupCase {
   return {
@@ -143,6 +145,7 @@ function toCase(row: GroupCaseRow): GroupCase {
     projectName: row.project_name,
     programCode: row.program_code ?? null,
     pocOwnerId: row.poc_owner_id ?? null,
+    source: row.source ?? null,
     stage: row.stage,
     mentorName: row.mentor_name,
     mentorIntroSentAt: row.mentor_intro_sent_at ? new Date(row.mentor_intro_sent_at) : null,
@@ -167,6 +170,146 @@ export async function findCaseById(id: string): Promise<GroupCase | null> {
   });
   const rows = await call<GroupCaseRow[]>('GET', `/group_cases?${params}`);
   return rows[0] ? toCase(rows[0]) : null;
+}
+
+export interface CaseStudent {
+  id: string;
+  caseId: string;
+  studentName: string;
+  studentPhone: string | null;
+  studentEmail: string | null;
+  parentName: string | null;
+  parentPhone: string | null;
+  parentEmail: string | null;
+  isPrimary: boolean;
+}
+
+interface CaseStudentRow {
+  id: string;
+  case_id: string;
+  student_name: string;
+  student_phone: string | null;
+  student_email: string | null;
+  parent_name: string | null;
+  parent_phone: string | null;
+  parent_email: string | null;
+  is_primary: boolean;
+}
+
+export async function listCaseStudents(caseId: string): Promise<CaseStudent[]> {
+  const params = new URLSearchParams({
+    select: 'id,case_id,student_name,student_phone,student_email,parent_name,parent_phone,parent_email,is_primary',
+    case_id: `eq.${caseId}`,
+    status: 'eq.ACTIVE',
+    order: 'is_primary.desc,added_at.asc',
+  });
+  const rows = await call<CaseStudentRow[]>('GET', `/case_students?${params}`);
+  return rows.map((row) => ({
+    id: row.id,
+    caseId: row.case_id,
+    studentName: row.student_name,
+    studentPhone: row.student_phone,
+    studentEmail: row.student_email,
+    parentName: row.parent_name,
+    parentPhone: row.parent_phone,
+    parentEmail: row.parent_email,
+    isPrimary: row.is_primary,
+  }));
+}
+
+export interface SetupStudent {
+  caseId: string;
+  caseStudentId: string;
+  cosmicStudentId: string | null;
+  cosmicUserId: string | null;
+  accountStatus: StepStatus;
+  driveAccessStatus: StepStatus;
+  pendingCosmicCredentials: { username: string; password: string; email: string } | null;
+  credentialsDeliveredAt: Date | null;
+  attempts: number;
+  lastError: string | null;
+}
+
+interface SetupStudentRow {
+  case_id: string;
+  case_student_id: string;
+  cosmic_student_id: string | null;
+  cosmic_user_id: string | null;
+  account_status: StepStatus;
+  drive_access_status: StepStatus;
+  pending_cosmic_credentials: SetupStudent['pendingCosmicCredentials'];
+  credentials_delivered_at: string | null;
+  attempts: number;
+  last_error: string | null;
+}
+
+function toSetupStudent(row: SetupStudentRow): SetupStudent {
+  return {
+    caseId: row.case_id,
+    caseStudentId: row.case_student_id,
+    cosmicStudentId: row.cosmic_student_id,
+    cosmicUserId: row.cosmic_user_id,
+    accountStatus: row.account_status,
+    driveAccessStatus: row.drive_access_status,
+    pendingCosmicCredentials: row.pending_cosmic_credentials,
+    credentialsDeliveredAt: row.credentials_delivered_at ? new Date(row.credentials_delivered_at) : null,
+    attempts: row.attempts,
+    lastError: row.last_error,
+  };
+}
+
+/** Ensure every active roster member has independent provisioning state. */
+export async function ensureSetupStudents(caseId: string): Promise<SetupStudent[]> {
+  const students = await listCaseStudents(caseId);
+  for (const student of students) {
+    await call<SetupStudentRow[]>('POST', '/project_setup_students?on_conflict=case_id,case_student_id', {
+      body: { case_id: caseId, case_student_id: student.id },
+      prefer: 'resolution=ignore-duplicates,return=minimal',
+    });
+  }
+  const params = new URLSearchParams({
+    select: '*',
+    case_id: `eq.${caseId}`,
+    order: 'created_at.asc',
+  });
+  return (await call<SetupStudentRow[]>('GET', `/project_setup_students?${params}`)).map(toSetupStudent);
+}
+
+export interface SetupStudentPatch {
+  cosmicStudentId?: string | null;
+  cosmicUserId?: string | null;
+  accountStatus?: StepStatus;
+  driveAccessStatus?: StepStatus;
+  pendingCosmicCredentials?: SetupStudent['pendingCosmicCredentials'];
+  credentialsDeliveredAt?: Date | null;
+  attempts?: number;
+  lastError?: string | null;
+}
+
+export async function updateSetupStudent(
+  caseId: string,
+  caseStudentId: string,
+  patch: SetupStudentPatch
+): Promise<SetupStudent> {
+  const body: Record<string, unknown> = { updated_at: new Date().toISOString() };
+  const set = (column: string, value: unknown) => {
+    if (value !== undefined) body[column] = value instanceof Date ? value.toISOString() : value;
+  };
+  set('cosmic_student_id', patch.cosmicStudentId);
+  set('cosmic_user_id', patch.cosmicUserId);
+  set('account_status', patch.accountStatus);
+  set('drive_access_status', patch.driveAccessStatus);
+  set('pending_cosmic_credentials', patch.pendingCosmicCredentials);
+  set('credentials_delivered_at', patch.credentialsDeliveredAt);
+  set('attempts', patch.attempts);
+  set('last_error', patch.lastError);
+  const rows = await call<SetupStudentRow[]>(
+    'PATCH',
+    `/project_setup_students?case_id=eq.${encodeURIComponent(caseId)}&case_student_id=eq.${encodeURIComponent(caseStudentId)}`,
+    { body, prefer: 'return=representation' }
+  );
+  if (!rows[0]) throw new DbError('project_setup_students row not found', 404, rows);
+  return toSetupStudent(rows[0]);
 }
 
 // ---------------------------------------------------------------------------
@@ -389,6 +532,29 @@ export async function listPocBootstrapRunnable(maxAttempts: number): Promise<Pro
   params.set('group_cases.poc_owner_id', 'not.is.null');
   params.set('group_cases.operations_stopped_at', 'is.null');
   if (maxAttempts > 0) params.set('poc_attempts', `lt.${maxAttempts}`);
+  params.set('order', 'updated_at.asc');
+  const rows = await call<ProjectSetupRow[]>('GET', `/project_setups?${params}`);
+  return rows.map(toSetup);
+}
+
+/**
+ * CMP projects created during the projects-table rollout were fully linked in
+ * COSMIC but their id was stored in the legacy cosmic_poc_project_id column.
+ * Reconcile those rows once so the dashboard and later consumers see the
+ * ordinary project and its completed SYNC bridge.
+ */
+export async function listCmpBridgeRepairable(): Promise<ProjectSetup[]> {
+  const params = new URLSearchParams();
+  params.set(
+    'select',
+    '*,group_cases!inner(program_code,operations_stopped_at)'
+  );
+  params.set('poc_status', 'eq.DONE');
+  params.set('cosmic_project_id', 'is.null');
+  params.set('cosmic_poc_project_id', 'not.is.null');
+  params.set('step_cosmic_sync_group', 'neq.OK');
+  params.set('group_cases.program_code', 'eq.CMP');
+  params.set('group_cases.operations_stopped_at', 'is.null');
   params.set('order', 'updated_at.asc');
   const rows = await call<ProjectSetupRow[]>('GET', `/project_setups?${params}`);
   return rows.map(toSetup);

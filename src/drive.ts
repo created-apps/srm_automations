@@ -34,7 +34,7 @@ const RETRIES = 4;
 const RETRYABLE = new Set([429, 500, 502, 503, 504]);
 
 async function call<T>(
-  method: 'GET' | 'POST' | 'DELETE',
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
   pathname: string,
   init: { query?: Record<string, string>; body?: unknown } = {}
 ): Promise<T> {
@@ -53,7 +53,7 @@ async function call<T>(
 }
 
 async function callOnce<T>(
-  method: 'GET' | 'POST' | 'DELETE',
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
   pathname: string,
   init: { query?: Record<string, string>; body?: unknown }
 ): Promise<T> {
@@ -108,6 +108,14 @@ export async function createFolder(
     id: file.id,
     url: file.webViewLink ?? `https://drive.google.com/drive/folders/${file.id}`,
   };
+}
+
+/** Keep a shared project folder aligned with the WhatsApp/COSMIC name. */
+export async function renameFile(fileId: string, name: string): Promise<void> {
+  await call<DriveFile>('PATCH', `/files/${encodeURIComponent(fileId)}`, {
+    query: { fields: 'id,name' },
+    body: { name },
+  });
 }
 
 /** Where new student folders go: the configured sub-folder, else the drive root. */

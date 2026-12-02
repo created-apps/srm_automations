@@ -219,6 +219,34 @@ export async function createProject(input: ProjectCreateInput): Promise<{ id: st
   return { id: row.id };
 }
 
+export async function setProjectName(projectId: string, projectName: string): Promise<void> {
+  await call('PUT', `/projects/${encodeURIComponent(projectId)}`, {
+    body: { project_name: projectName },
+  });
+}
+
+export async function getProjectById(projectId: string): Promise<{
+  id: string;
+  sync_group_id?: string | null;
+} | null> {
+  try {
+    return await call('GET', `/projects/${encodeURIComponent(projectId)}`);
+  } catch (err) {
+    if (err instanceof CosmicError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+export async function enrollProjectStudents(
+  projectId: string,
+  studentIds: string[],
+  primaryStudentId: string
+): Promise<void> {
+  await call('POST', `/projects/${encodeURIComponent(projectId)}/students`, {
+    body: { student_ids: studentIds, primary_student_id: primaryStudentId },
+  });
+}
+
 export async function findCmpProject(
   studentId: string,
   syncGroupId: string,
@@ -307,6 +335,37 @@ export async function createPocProject(input: {
 }): Promise<{ id: string }> {
   const row = await call<{ id: string }>('POST', '/poc-projects/', { body: input });
   return { id: row.id };
+}
+
+export async function setPocProjectName(
+  pocProjectId: string,
+  projectName: string
+): Promise<void> {
+  await call('PUT', `/poc-projects/${encodeURIComponent(pocProjectId)}`, {
+    body: { project_name: projectName },
+  });
+}
+
+export async function getPocProjectById(pocProjectId: string): Promise<{
+  id: string;
+  sync_group_id?: string | null;
+} | null> {
+  try {
+    return await call('GET', `/poc-projects/${encodeURIComponent(pocProjectId)}`);
+  } catch (err) {
+    if (err instanceof CosmicError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+export async function enrollPocProjectStudents(
+  pocProjectId: string,
+  studentIds: string[],
+  primaryStudentId: string
+): Promise<void> {
+  await call('POST', `/poc-projects/${encodeURIComponent(pocProjectId)}/students`, {
+    body: { student_ids: studentIds, primary_student_id: primaryStudentId },
+  });
 }
 
 export async function findPocProject(
