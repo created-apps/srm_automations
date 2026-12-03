@@ -347,11 +347,6 @@ function credentialsMessage(studentName: string, c: cosmic.Credentials): string 
   );
 }
 
-function directChatId(phone: string | null | undefined): string | null {
-  const digits = (phone ?? '').replace(/\D/g, '');
-  return digits ? `${digits}@c.us` : null;
-}
-
 interface CosmicStudentStep {
   outcome: StepOutcome;
   credentials?: cosmic.Credentials;
@@ -474,9 +469,10 @@ async function ensureCosmicStudent(
 
   if (deliverCredentials && created.credentials) {
     try {
-      const recipient = directChatId(c.studentPhone) ?? directChatId(c.parentPhone);
-      if (!recipient) throw new Error('no direct student or parent phone');
-      await periskope.sendMessage(recipient, credentialsMessage(c.studentName, created.credentials));
+      // Credentials go to the project's WhatsApp group, where the family and
+      // the team can both see them -- never to a personal chat.
+      if (!c.chatId) throw new Error('case has no WhatsApp group');
+      await periskope.sendMessage(c.chatId, credentialsMessage(c.studentName, created.credentials));
     } catch (err) {
       // Never lose a one-time password: fall back to Slack.
       const m = err instanceof Error ? err.message : String(err);
@@ -738,16 +734,15 @@ async function stepCosmicSyncGroup(c: GroupCase, s: ProjectSetup): Promise<StepO
   return { status: 'OK' };
 }
 
+/** Post a student's COSMIC login in the project's WhatsApp group. */
 async function deliverCredentialsAfterPocProject(
   c: GroupCase,
   credentials: cosmic.Credentials,
-  studentName = c.studentName,
-  phone: string | null = c.studentPhone || c.parentPhone
+  studentName = c.studentName
 ): Promise<void> {
   try {
-    const recipient = directChatId(phone);
-    if (!recipient) throw new Error('no direct student or parent phone');
-    await periskope.sendMessage(recipient, credentialsMessage(studentName, credentials));
+    if (!c.chatId) throw new Error('case has no WhatsApp group');
+    await periskope.sendMessage(c.chatId, credentialsMessage(studentName, credentials));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     await slack.postNote(
@@ -939,8 +934,7 @@ export async function runPocBootstrap(caseId: string): Promise<void> {
         await deliverCredentialsAfterPocProject(
           c,
           state.pendingCosmicCredentials,
-          student.studentName,
-          student.studentPhone || student.parentPhone
+          student.studentName
         );
         await db.updateSetupStudent(caseId, student.id, {
           pendingCosmicCredentials: null,
