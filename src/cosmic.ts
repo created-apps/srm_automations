@@ -172,6 +172,28 @@ export async function findStudentByEmail(
   return hit ? { id: hit.id, user_id: hit.user_id ?? '' } : null;
 }
 
+/** Confirm a persisted provisioning pointer still names a live student. */
+export async function findStudentById(
+  studentId: string
+): Promise<{ id: string; user_id: string; email: string } | null> {
+  const rows = await call<{ id: string; user_id?: string; email?: string }[]>('GET', '/students/');
+  const hit = rows.find((row) => row.id === studentId);
+  return hit
+    ? { id: hit.id, user_id: hit.user_id ?? '', email: hit.email ?? '' }
+    : null;
+}
+
+/** Add (or reactivate) one programme without replacing the student's others. */
+export async function ensureStudentProgramme(
+  studentId: string,
+  programmeCode: 'PPP' | 'RBP' | 'CMP'
+): Promise<void> {
+  await call(
+    'PUT',
+    `/students/${encodeURIComponent(studentId)}/programmes/${programmeCode}`
+  );
+}
+
 // --- Mentors ---------------------------------------------------------------
 
 /** Resolve a COSMIC mentor id by email first, then by exact (normalised) name. */
@@ -209,6 +231,7 @@ export interface ProjectCreateInput {
   project_name: string;
   project_description?: string;
   project_track?: string;
+  programme_code?: 'PPP' | 'RBP' | 'CMP';
   status?: string;
   start_date?: string; // YYYY-MM-DD
   end_date?: string; // YYYY-MM-DD
@@ -222,6 +245,15 @@ export async function createProject(input: ProjectCreateInput): Promise<{ id: st
 export async function setProjectName(projectId: string, projectName: string): Promise<void> {
   await call('PUT', `/projects/${encodeURIComponent(projectId)}`, {
     body: { project_name: projectName },
+  });
+}
+
+export async function setProjectProgramme(
+  projectId: string,
+  programmeCode: 'PPP' | 'RBP' | 'CMP'
+): Promise<void> {
+  await call('PUT', `/projects/${encodeURIComponent(projectId)}`, {
+    body: { programme_code: programmeCode },
   });
 }
 
@@ -258,12 +290,14 @@ export async function findCmpProject(
     mentor_id?: string | null;
     poc_owner_id?: string | null;
     sync_group_id?: string | null;
+    programme_code?: string | null;
   }>>('GET', '/projects/');
 
   const candidates = rows.filter(
     (row) =>
       row.student_id === studentId &&
-      !row.mentor_id
+      !row.mentor_id &&
+      (row.programme_code === 'CMP' || !row.programme_code)
   );
   // Prefer the fully linked row. The unlinked fallback recovers a crash after
   // project creation but before the SYNC group PATCH, without making a second
@@ -332,6 +366,7 @@ export async function createPocProject(input: {
   sync_group_id: string;
   project_name: string;
   project_track: 'product' | 'product_research';
+  programme_code?: 'PPP' | 'RBP' | 'CMP';
 }): Promise<{ id: string }> {
   const row = await call<{ id: string }>('POST', '/poc-projects/', { body: input });
   return { id: row.id };
@@ -343,6 +378,15 @@ export async function setPocProjectName(
 ): Promise<void> {
   await call('PUT', `/poc-projects/${encodeURIComponent(pocProjectId)}`, {
     body: { project_name: projectName },
+  });
+}
+
+export async function setPocProjectProgramme(
+  pocProjectId: string,
+  programmeCode: 'PPP' | 'RBP' | 'CMP'
+): Promise<void> {
+  await call('PUT', `/poc-projects/${encodeURIComponent(pocProjectId)}`, {
+    body: { programme_code: programmeCode },
   });
 }
 
@@ -370,18 +414,24 @@ export async function enrollPocProjectStudents(
 
 export async function findPocProject(
   studentId: string,
-  syncGroupId: string
+  syncGroupId: string,
+  programmeCode?: 'PPP' | 'RBP' | 'CMP'
 ): Promise<{ id: string; poc_owner_id: string | null } | null> {
   const rows = await call<Array<{
     id: string;
     student_id: string;
     sync_group_id: string;
     poc_owner_id?: string | null;
+    programme_code?: string | null;
   }>>(
     'GET',
     '/poc-projects/'
   );
-  const hit = rows.find((row) => row.student_id === studentId && row.sync_group_id === syncGroupId);
+  const hit = rows.find((row) =>
+    row.student_id === studentId &&
+    row.sync_group_id === syncGroupId &&
+    (!programmeCode || row.programme_code === programmeCode || !row.programme_code)
+  );
   return hit ? { id: hit.id, poc_owner_id: hit.poc_owner_id ?? null } : null;
 }
 
