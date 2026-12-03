@@ -343,7 +343,10 @@ function credentialsMessage(studentName: string, c: cosmic.Credentials): string 
     `Login at ${config.cosmic.loginUrl}\n` +
     `Email: ${c.email}\n` +
     `Password: ${c.password}\n` +
-    `Please change your password after your first login.`
+    `Please change your password after your first login.`+
+    `You can now book an ideation call using the credentials shared with you.`+
+    `Please log in to the LMS and book a convenient slot for the call.` +
+    `Please find it under Book a Call-POC in LMS.`
   );
 }
 
