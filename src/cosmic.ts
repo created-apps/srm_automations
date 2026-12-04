@@ -186,7 +186,7 @@ export async function findStudentById(
 /** Add (or reactivate) one programme without replacing the student's others. */
 export async function ensureStudentProgramme(
   studentId: string,
-  programmeCode: 'PPP' | 'RBP' | 'CMP'
+  programmeCode: 'PPP' | 'RBP' | 'CMP' | 'ENC'
 ): Promise<void> {
   await call(
     'PUT',
@@ -231,7 +231,7 @@ export interface ProjectCreateInput {
   project_name: string;
   project_description?: string;
   project_track?: string;
-  programme_code?: 'PPP' | 'RBP' | 'CMP';
+  programme_code?: 'PPP' | 'RBP' | 'CMP' | 'ENC';
   status?: string;
   start_date?: string; // YYYY-MM-DD
   end_date?: string; // YYYY-MM-DD
@@ -250,7 +250,7 @@ export async function setProjectName(projectId: string, projectName: string): Pr
 
 export async function setProjectProgramme(
   projectId: string,
-  programmeCode: 'PPP' | 'RBP' | 'CMP'
+  programmeCode: 'PPP' | 'RBP' | 'CMP' | 'ENC'
 ): Promise<void> {
   await call('PUT', `/projects/${encodeURIComponent(projectId)}`, {
     body: { programme_code: programmeCode },
@@ -366,7 +366,7 @@ export async function createPocProject(input: {
   sync_group_id: string;
   project_name: string;
   project_track: 'product' | 'product_research';
-  programme_code?: 'PPP' | 'RBP' | 'CMP';
+  programme_code?: 'PPP' | 'RBP' | 'CMP' | 'ENC';
 }): Promise<{ id: string }> {
   const row = await call<{ id: string }>('POST', '/poc-projects/', { body: input });
   return { id: row.id };
@@ -383,7 +383,7 @@ export async function setPocProjectName(
 
 export async function setPocProjectProgramme(
   pocProjectId: string,
-  programmeCode: 'PPP' | 'RBP' | 'CMP'
+  programmeCode: 'PPP' | 'RBP' | 'CMP' | 'ENC'
 ): Promise<void> {
   await call('PUT', `/poc-projects/${encodeURIComponent(pocProjectId)}`, {
     body: { programme_code: programmeCode },
@@ -415,7 +415,7 @@ export async function enrollPocProjectStudents(
 export async function findPocProject(
   studentId: string,
   syncGroupId: string,
-  programmeCode?: 'PPP' | 'RBP' | 'CMP'
+  programmeCode?: 'PPP' | 'RBP' | 'CMP' | 'ENC'
 ): Promise<{ id: string; poc_owner_id: string | null } | null> {
   const rows = await call<Array<{
     id: string;
