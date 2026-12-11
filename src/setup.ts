@@ -264,7 +264,7 @@ async function stepMentorAccess(c: GroupCase, s: ProjectSetup): Promise<StepOutc
   }
 
   try {
-    await drive.grantAccess(s.driveFolderId, email, 'writer');
+    await drive.grantAccess(s.driveFolderId, email, 'fileOrganizer');
   } catch (err) {
     // Same allowance the family's addresses get: a non-Google address can't be
     // shared with, and no number of retries changes that.
@@ -962,7 +962,7 @@ export async function runPocBootstrap(caseId: string): Promise<void> {
       if (!actualEmail) {
         throw new Error(`POC Drive access: ${owner.name} has no actual_email`);
       }
-      await drive.grantAccess(s.driveFolderId, actualEmail, 'writer');
+      await drive.grantAccess(s.driveFolderId, actualEmail, 'fileOrganizer');
       s = await db.updateSetup(caseId, { stepPocDriveAccess: 'OK', lastError: null });
     }
 
@@ -1039,7 +1039,7 @@ export async function runResearchMentorSetup(caseId: string): Promise<void> {
     if (s.stepResearchDriveAccess !== 'OK') {
       if (!s.driveFolderId) throw new Error('research mentor Drive access: no Drive folder');
       if (!mentor.email) throw new Error(`${mentor.name} has no email for Drive access`);
-      await drive.grantAccess(s.driveFolderId, mentor.email, 'writer');
+      await drive.grantAccess(s.driveFolderId, mentor.email, 'fileOrganizer');
       if (
         c.previousResearchMentorSyncUserId &&
         c.previousResearchMentorSyncUserId !== c.mentorSyncUserId &&

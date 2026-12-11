@@ -131,7 +131,7 @@ export function studentsParentId(): string {
 export async function grantAccess(
   fileId: string,
   email: string,
-  role: 'reader' | 'commenter' | 'writer'
+  role: 'reader' | 'commenter' | 'writer' | 'fileOrganizer'
 ): Promise<void> {
   await call('POST', `/files/${encodeURIComponent(fileId)}/permissions`, {
     query: { sendNotificationEmail: 'true' },
