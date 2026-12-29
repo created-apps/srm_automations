@@ -326,14 +326,12 @@ function splitName(full: string): { first: string; last: string } {
  * COMP_AI country from a phone's dialling code. Phones are stored as bare
  * digits with the country code (WhatsApp format), e.g. 919876543210.
  * Note +1 also covers Canada, which therefore comes out as USA.
+ * Missing and unrecognized phone formats default to Worldwide.
  */
 function compAiCountryFromPhone(phone: string): cosmic.CompAiCountry {
   const digits = phone.replace(/\D/g, '');
   if (digits.length === 12 && digits.startsWith('91')) return 'India';
   if (digits.length === 11 && digits.startsWith('1')) return 'USA';
-  if (digits.length <= 10) {
-    throw new Error(`cosmic student: phone ${phone} has no country code, can't tell the COMP_AI country`);
-  }
   return 'Worldwide';
 }
 
@@ -343,9 +341,9 @@ function credentialsMessage(studentName: string, c: cosmic.Credentials): string 
     `Login at ${config.cosmic.loginUrl}\n` +
     `Email: ${c.email}\n` +
     `Password: ${c.password}\n` +
-    `Please change your password after your first login.`+
-    `You can now book an ideation call using the credentials shared with you.`+
-    `Please log in to the LMS and book a convenient slot for the call.` +
+    `Please change your password after your first login.\n\n` +
+    `You can now book an ideation call using the credentials shared with you.\n` +
+    `Please log in to the LMS and book a convenient slot for the call.\n` +
     `Please find it under Book a Call-POC in LMS.`
   );
 }
@@ -388,9 +386,8 @@ async function ensureCosmicStudent(
   const email = (c.studentEmail ?? '').trim();
   if (!email) throw new Error('cosmic student: case has no student email');
 
-  // COMP_AI country is compulsory; derive it from the student's phone, else the parent's.
+  // Prefer the student's phone, then the parent's, and default to Worldwide.
   const phoneForCountry = (c.studentPhone ?? '').trim() || (c.parentPhone ?? '').trim();
-  if (!phoneForCountry) throw new Error('cosmic student: case has no phone to derive the COMP_AI country from');
   const compAiCountry = compAiCountryFromPhone(phoneForCountry);
 
   if (!c.programCode) throw new Error('cosmic student: programme has not been selected');
@@ -537,7 +534,6 @@ async function ensureCosmicRoster(c: GroupCase, s: ProjectSetup): Promise<Provis
     const email = (student.studentEmail ?? '').trim();
     if (!email) throw new Error(`cosmic student: ${student.studentName} has no email`);
     const phoneForCountry = (student.studentPhone ?? '').trim() || (student.parentPhone ?? '').trim();
-    if (!phoneForCountry) throw new Error(`cosmic student: ${student.studentName} has no phone for COMP_AI country`);
 
     try {
       const { first, last } = splitName(student.studentName);
